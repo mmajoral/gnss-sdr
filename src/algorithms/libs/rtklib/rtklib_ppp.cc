@@ -1296,7 +1296,8 @@ void udpos_ppp(rtk_t *rtk)
             return;
         }
 
-    /* kinmatic mode without dynamics */
+    /* Kinematic position starts at the SPP fix or the predicted position.
+       Keep the broad position prior for unmodelled motion. */
     for (i = 0; i < 3; i++)
         {
             initx(rtk, rtk->sol.rr[i], VAR_POS_PPP, i);
@@ -2747,8 +2748,72 @@ int pppnx(const prcopt_t *opt)
 }
 
 
+/* Screen current observations at the predicted receiver position. A single
+ * residual evaluation with zero clock gives absolute code clock estimates
+ * in metres, including receiver clock jumps between epochs. */
+static void prepare_ppp_epoch(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav,
+    const double *rs, const double *dts, const double *var, const int *svh, double *azel)
+{
+    prcopt_t opt = rtk->opt;
+    opt.ionoopt = IONOOPT_BRDC;
+    opt.tropopt = TROPOPT_SAAS;
+    double x[NX] = {};
+    std::copy_n(rtk->x, 3, x);
+    if (opt.mode == PMODE_PPP_KINEMA)
+        {
+            /* Use the previous Doppler velocity before refreshing the solution.
+               Missing Doppler leaves zero velocity and hence no displacement. */
+            const double dt = timediff(obs[0].time, rtk->ppp_epoch);
+            for (int i = 0; i < 3; ++i)
+                {
+                    x[i] += rtk->sol.rr[i + 3] * dt;
+                }
+        }
+    constexpr int clock_count = NX - 3;  // position is held fixed
+    const int rows = n + clock_count;
+    std::vector<double> v(rows), H(NX * rows), variance(rows), resp(n);
+    std::vector<int> valid(n), excl(n);
+    int ns = 0;
+    rescode(1, obs, n, rs, dts, var, svh, nav, x, &opt, v.data(), H.data(),
+        variance.data(), azel, valid.data(), resp.data(), &ns, excl.data());
+
+    std::vector<double> samples[clock_count];
+    for (int i = 0; i < n; ++i)
+        {
+            if (valid[i])
+                {
+                    samples[ppp_clock_index(satsys(obs[i].sat, nullptr), &opt)].push_back(resp[i]);
+                }
+        }
+    sol_t &sol = rtk->sol;
+    const gtime_t previous = sol.time;
+    sol = {};
+    std::copy_n(x, 3, sol.rr);
+    double clocks[clock_count] = {};
+    for (int k = 0; k < clock_count; ++k)
+        {
+            if (!samples[k].empty())
+                {
+                    clocks[k] = ppp_median(std::move(samples[k]));
+                    sol.dtr[k] = (k == 0 ? clocks[k] : clocks[k] - clocks[0]) / SPEED_OF_LIGHT_M_S;
+                }
+        }
+    for (int i = 0; i < n; ++i)
+        {
+            if (valid[i])
+                {
+                    resp[i] -= clocks[ppp_clock_index(satsys(obs[i].sat, nullptr), &opt)];
+                }
+        }
+    sol.time = timeadd(obs[0].time, -sol.dtr[0]);
+    rtk->tt = timediff(sol.time, previous);
+    update_rover_status(rtk->ssat, obs, n, azel, valid.data(), resp.data(), excl.data());
+    estvel(obs, n, rs, dts, nav, &opt, &sol, azel, valid.data());
+}
+
+
 /* precise point positioning -------------------------------------------------*/
-void pppos(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav)
+void pppos(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav, bool resume_ppp)
 {
     const prcopt_t *opt = &rtk->opt;
     double *rs;
@@ -2778,14 +2843,19 @@ void pppos(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav)
             rtk->ssat[i].fix[0] = 0;
         }
 
+    /* satellite positions and clocks */
+    satposs(obs[0].time, obs, n, nav, rtk->opt.sateph, rs, dts, var, svh.data());
+    if (resume_ppp)
+        {
+            prepare_ppp_epoch(rtk, obs, n, nav, rs, dts, var, svh.data(), azel);
+        }
+
     /* temporal update of states */
     udstate_ppp(rtk, obs, n, nav);
 
     trace(4, "x(0)=");
     tracemat(4, rtk->x, 1, NR_PPP(opt), 13, 4);
 
-    /* satellite positions and clocks */
-    satposs(obs[0].time, obs, n, nav, rtk->opt.sateph, rs, dts, var, svh.data());
 
     /* The broadcast accuracy would weight the carrier phases of a satellite
        with Galileo HAS corrections at the meter level. The single point

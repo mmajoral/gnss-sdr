@@ -14,8 +14,11 @@
  */
 
 #include "rtklib.h"
+#include "rtklib_ephemeris.h"
 #include "rtklib_pntpos.h"
 #include "rtklib_rtkcmn.h"
+#include "rtklib_rtkpos.h"
+#include "rtklib_rtksvr.h"
 #include <gtest/gtest.h>
 #include <cmath>
 #include <vector>
@@ -185,5 +188,112 @@ TEST(RtklibPntposTest, RaimFdeRefersExcludedSatelliteToFinalPosition)
             SCOPED_TRACE(i);
             EXPECT_NEAR(azel[2 * i], az_deg[i] * D2R, 1e-8);
             EXPECT_NEAR(azel[2 * i + 1], el_deg[i] * D2R, 1e-8);
+        }
+}
+
+
+TEST(RtklibPntposTest, PppResumesWithoutSinglePointFix)
+{
+    const gtime_t start = gpst2time(2300, 100000.0);
+    double speed = 0.0;
+    std::vector<eph_t> eph(32);
+    nav_t nav{};
+    nav.eph = eph.data();
+    nav.n = static_cast<int>(eph.size());
+    for (int i = 0; i < nav.n; ++i)
+        {
+            eph[i].sat = i + 1;
+            eph[i].toe = eph[i].toc = start;
+            eph[i].toes = 100000.0;
+            eph[i].A = 26560000.0;
+            eph[i].i0 = 0.94;
+            eph[i].M0 = 0.75 * i;
+            eph[i].OMG0 = 2.1 * i;
+            nav.lam[i][0] = SPEED_OF_LIGHT_M_S / FREQ1;
+            nav.lam[i][1] = SPEED_OF_LIGHT_M_S / FREQ2;
+        }
+    auto observations = [&](double seconds, double clock_m) {
+        const double receiver[3] = {RE_WGS84, speed * seconds, 0.0};
+        std::vector<obsd_t> obs;
+        for (const auto& satellite : eph)
+            {
+                obsd_t o{};
+                o.time = timeadd(start, seconds);
+                o.sat = satellite.sat;
+                o.rcv = 1;
+                double direction[3]{};
+                o.P[0] = 22000000.0;
+                for (int j = 0; j < 5; ++j)
+                    {
+                        double rs[3], dt, variance;
+                        eph2pos(timeadd(o.time, -o.P[0] / SPEED_OF_LIGHT_M_S), &satellite, rs, &dt, &variance);
+                        o.P[0] = geodist(rs, receiver, direction) - SPEED_OF_LIGHT_M_S * dt + clock_m;
+                    }
+                if (direction[0] < 0.25)
+                    {
+                        continue;
+                    }
+                // Derive Doppler from the range change over one millisecond.
+                double rs[3], dt, variance;
+                const double moved[3] = {RE_WGS84, speed * (seconds + 0.001), 0.0};
+                eph2pos(timeadd(o.time, 0.001 - o.P[0] / SPEED_OF_LIGHT_M_S), &satellite, rs, &dt, &variance);
+                const double range = geodist(rs, moved, direction) - SPEED_OF_LIGHT_M_S * dt + clock_m;
+                o.P[1] = o.P[0];
+                o.code[0] = CODE_L1C;
+                o.code[1] = CODE_L2C;
+                for (int f = 0; f < 2; ++f)
+                    {
+                        o.L[f] = o.P[f] / nav.lam[o.sat - 1][f] + 100.0;
+                        o.D[f] = (o.P[0] - range) / (0.001 * nav.lam[o.sat - 1][f]);
+                        o.SNR[f] = 180;
+                    }
+                obs.push_back(o);
+            }
+        return obs;
+    };
+
+    for (int mode : {PMODE_PPP_STATIC, PMODE_PPP_KINEMA})
+        {
+            SCOPED_TRACE(mode);
+            speed = mode == PMODE_PPP_KINEMA ? 20.0 : 0.0;
+            auto first = observations(0.0, 100.0);
+            auto next = observations(1.0, 1100.0);
+            ASSERT_GE(first.size(), 5U);
+            ASSERT_GE(next.size(), 3U);
+            prcopt_t opt = PRCOPT_DEFAULT;
+            opt.mode = mode;
+            opt.ionoopt = IONOOPT_IFLC;
+            opt.elmin = 0.2;
+            opt.modear = 0;
+            rtk_t rtk{};
+            rtkinit(&rtk, &opt);
+            EXPECT_EQ(rtkpos(&rtk, first.data(), first.size(), &nav), 1);
+            EXPECT_EQ(rtk.sol.stat, SOLQ_PPP);
+            EXPECT_NEAR(rtk.sol.rr[4], speed, 0.1);
+            // Three GPS satellites cannot give an independent SPP position.
+            EXPECT_EQ(rtkpos(&rtk, next.data(), 3, &nav), 1);
+            EXPECT_EQ(rtk.sol.stat, SOLQ_PPP);
+            EXPECT_EQ(rtk.sol.ns, 3);
+            EXPECT_NEAR(rtk.sol.dtr[0], 1100.0, 30.0);
+            EXPECT_NEAR(rtk.tt, 1.0, 0.001);
+            auto late = observations(2.001, 100.0);  // 1.001 s since the previous epoch
+            EXPECT_EQ(rtkpos(&rtk, late.data(), 3, &nav), 0);
+            EXPECT_EQ(rtk.sol.stat, SOLQ_NONE);
+            EXPECT_EQ(rtkpos(&rtk, late.data(), late.size(), &nav), 1);
+            EXPECT_EQ(rtk.sol.stat, SOLQ_PPP);
+
+            // Disable measurement updates to inspect the prediction directly.
+            const double previous_y = rtk.sol.rr[1];
+            auto half_second = observations(2.501, 100.0);
+            rtk.opt.niter = 0;
+            rtkpos(&rtk, half_second.data(), half_second.size(), &nav);
+            EXPECT_NEAR(rtk.x[1], previous_y + speed * 0.5, 0.05);
+            EXPECT_EQ(rtk.sol.stat, SOLQ_NONE);
+            rtk.opt.niter = 1;
+            auto recovery = observations(3.001, 100.0);
+            EXPECT_EQ(rtkpos(&rtk, recovery.data(), 3, &nav), 0);
+            EXPECT_EQ(rtkpos(&rtk, recovery.data(), recovery.size(), &nav), 1);
+            EXPECT_EQ(rtk.sol.stat, SOLQ_PPP);
+            rtkfree(&rtk);
         }
 }

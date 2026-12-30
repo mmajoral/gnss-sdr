@@ -143,6 +143,9 @@ void estvel(const obsd_t *obs, int n, const double *rs, const double *dts,
     const nav_t *nav, const prcopt_t *opt, sol_t *sol,
     const double *azel, const int *vsat);
 
+void update_rover_status(ssat_t *ssat, const obsd_t *obs, int n, const double *azel_,
+    const int *vsat, const double *resp, const int *excl);
+
 /*!
  * \brief single-point positioning
  * compute receiver position, velocity, clock bias by single-point positioning

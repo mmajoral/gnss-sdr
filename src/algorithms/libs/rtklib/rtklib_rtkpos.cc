@@ -36,6 +36,7 @@
 #include "rtklib_ppp.h"
 #include "rtklib_tides.h"
 #include <algorithm>
+#include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -750,7 +751,8 @@ void udpos(rtk_t *rtk, double tt)
             return;
         }
 
-    /* kinmatic mode without dynamics */
+    /* Kinematic position starts at the SPP fix or the predicted position.
+       Keep the broad position prior for unmodelled motion. */
     if (!rtk->opt.dynamics)
         {
             for (i = 0; i < 3; i++)
@@ -3275,6 +3277,7 @@ void rtkinit(rtk_t *rtk, const prcopt_t *opt)
     rtk->nx = opt->mode <= PMODE_FIXED ? NX_RTK(opt) : pppnx(opt);
     rtk->na = opt->mode <= PMODE_FIXED ? NR_RTK(opt) : pppnx(opt);
     rtk->tt = 0.0;
+    rtk->ppp_epoch = {};
     rtk->x = zeros(rtk->nx, 1);
     rtk->P = zeros(rtk->nx, rtk->nx);
     rtk->xa = zeros(rtk->na, 1);
@@ -3407,13 +3410,32 @@ int rtkpos(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav)
         {
         }
 
+    /* Only a successful PPP update can seed the next epoch. */
+    const bool sequential_ppp = opt->mode == PMODE_PPP_STATIC || opt->mode == PMODE_PPP_KINEMA;
+    bool resume_ppp = sequential_ppp && nu > 0 &&
+                         (rtk->sol.stat == SOLQ_PPP || rtk->sol.stat == SOLQ_FIX);
+    if (resume_ppp)
+        {
+            /* Compare observation times so receiver clock corrections cannot
+               trigger reacquisition at a regular 1 Hz cadence. */
+            constexpr double max_ppp_gap_s = 1.0;
+            const double gap = timediff(obs[0].time, rtk->ppp_epoch);
+            resume_ppp = gap > 0.0 && gap <= max_ppp_gap_s;
+        }
+    if (sequential_ppp && !resume_ppp && norm_rtk(rtk->x, 3) > 0.0)
+        {
+            /* Discard stale ambiguities and covariance before reacquisition. */
+            const prcopt_t options = *opt;
+            rtkfree(rtk);
+            rtkinit(rtk, &options);
+        }
     time = rtk->sol.time; /* previous epoch */
 
     /* rover position by single point positioning */
-    if (!pntpos(obs, nu, nav, &rtk->opt, &rtk->sol, nullptr, rtk->ssat, msg))
+    if (!resume_ppp && !pntpos(obs, nu, nav, &rtk->opt, &rtk->sol, nullptr, rtk->ssat, msg))
         {
             errmsg(rtk, "point pos error (%s)\n", msg);
-            if (!rtk->opt.dynamics)
+            if (sequential_ppp || !rtk->opt.dynamics)
                 {
                     outsolstat(rtk);
                     return 0;
@@ -3431,7 +3453,7 @@ int rtkpos(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav)
             return 1;
         }
     /* suppress output of single solution */
-    if (!opt->outsingle)
+    if (resume_ppp || !opt->outsingle)
         {
             rtk->sol.stat = SOLQ_NONE;
         }
@@ -3440,7 +3462,11 @@ int rtkpos(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav)
         {
             /* as pntpos() above: the per-observation arrays of pppos() hold
                MAXOBS entries */
-            pppos(rtk, obs, std::min(nu, static_cast<int>(MAXOBS)), nav);
+            pppos(rtk, obs, std::min(nu, static_cast<int>(MAXOBS)), nav, resume_ppp);
+            if (sequential_ppp)
+                {
+                    rtk->ppp_epoch = obs[0].time;
+                }
             outsolstat(rtk);
             return 1;
         }

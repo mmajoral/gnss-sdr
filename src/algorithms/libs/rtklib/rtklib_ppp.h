@@ -202,6 +202,6 @@ int res_ppp(int iter, const obsd_t *obs, int n, const double *rs,
 
 int pppnx(const prcopt_t *opt);
 
-void pppos(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav);
+void pppos(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav, bool resume_ppp = false);
 
 #endif

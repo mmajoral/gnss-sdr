@@ -1158,6 +1158,7 @@ typedef struct
     double rb[6];           /* base position/velocity (ecef) (m|m/s) */
     int nx, na;             /* number of float states/fixed states */
     double tt;              /* time difference between current and previous (s) */
+    gtime_t ppp_epoch; /* previous uncorrected observation time for PPP */
     double *x, *P;          /* float states and their covariance */
     double *xa, *Pa;        /* fixed states and their covariance */
     int nfix;               /* number of continuous fixes of ambiguity */
